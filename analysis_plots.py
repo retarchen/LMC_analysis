@@ -15,6 +15,7 @@ from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 from astropy import wcs
 from reproject import reproject_interp
 from astropy.wcs import WCSSUB_CELESTIAL
+from sklearn.linear_model import LinearRegression
 
 
 # Sample DataFrames
@@ -88,8 +89,103 @@ def cdf(_data, bins=30,log=False,xmin=-1e20,xmax=1e20,pdf=False,num_pdf=False):
     #adjusted_bin_edges = np.insert(bin_edges[:-1]+gap, 0, bin_edges[0]+gap)
 
     #return adjusted_bin_edges, cdf
+    
 
-def bootstrap_cdf(x, x_err, trials=500,bins=40,log=False,xmin=-1e20,xmax=1e20,pdf=False,num_pdf=False):
+def bootstrap_cdf(x, x_err=None, trials=1000, bins=30, log=False,
+                   xmin=None, xmax=None, pdf=False, num_pdf=False,
+                   use_errors=True, seed=None, cap_factor=50.0):
+    """
+    Real bootstrap (resample-with-replacement) for CDF/PDF.
+    Optionally includes measurement errors via Monte Carlo perturbation.
+
+    Returns:
+      xgrid, y_med, y_lo, y_hi
+    """
+    rng = np.random.default_rng(seed)
+
+    x = np.asarray(x, float)
+    if x_err is not None:
+        x_err = np.asarray(x_err, float)
+
+    # basic cleaning
+    good = np.isfinite(x)
+    if x_err is not None:
+        good &= np.isfinite(x_err)
+    x = x[good]
+    if x_err is not None:
+        x_err = x_err[good]
+
+    if log:
+        # keep only positive values for log
+        pos = x > 0
+        x = x[pos]
+        if x_err is not None:
+            x_err = x_err[pos]
+
+    n = len(x)
+    if n == 0:
+        raise ValueError("No valid data points to bootstrap.")
+
+    # set range once (important: fixed across trials)
+    if xmin is None or xmax is None:
+        if log:
+            lx = np.log10(x)
+            xmin = np.nanmin(lx) if xmin is None else xmin
+            xmax = np.nanmax(lx) if xmax is None else xmax
+        else:
+            xmin = np.nanmin(x) if xmin is None else xmin
+            xmax = np.nanmax(x) if xmax is None else xmax
+
+    # run trials
+    all_y = []
+    xgrid_ref = None
+
+    for _ in range(trials):
+        # ----- REAL bootstrap: resample objects with replacement -----
+        idx = rng.integers(0, n, size=n)
+        xb = x[idx]
+
+        # ----- optional: include measurement uncertainty -----
+        if (x_err is not None) and use_errors:
+            eb = x_err[idx]
+            # cap huge errors safely (no in-place modification)
+            eb = np.minimum(eb, cap_factor * np.abs(xb))
+
+            if log:
+                # perturb in log10 space (recommended)
+                logx = np.log10(xb)
+                sig_logx = eb / (xb * np.log(10))  # approx
+                logx_samp = logx + rng.normal(0.0, sig_logx)
+                x_sample = 10**logx_samp
+            else:
+                x_sample = rng.normal(loc=xb, scale=eb)
+        else:
+            x_sample = xb
+
+        # compute CDF or PDF on fixed grid
+        xgrid, yvals = cdf(x_sample, bins=bins, log=log,
+                           xmin=xmin, xmax=xmax, pdf=pdf, num_pdf=num_pdf)
+
+        if xgrid_ref is None:
+            xgrid_ref = xgrid
+        else:
+            # safety check: grids must match
+            if len(xgrid) != len(xgrid_ref) or np.any(xgrid != xgrid_ref):
+                raise RuntimeError("CDF/PDF x-grid changed across trials. Check cdf() binning/range.")
+
+        all_y.append(yvals)
+
+    all_y = np.asarray(all_y)
+
+    # percentiles (choose what you want)
+    y_med = np.percentile(all_y, 50.0, axis=0)
+    y_lo  = np.percentile(all_y, 0, axis=0)  # ~68% CI
+    y_hi  = np.percentile(all_y, 100, axis=0)
+
+    return xgrid_ref, y_med, y_lo, y_hi
+
+
+def monte_cdf(x, x_err, trials=500,bins=40,log=False,xmin=-1e20,xmax=1e20,pdf=False,num_pdf=False):
     """Perform bootstrap resampling on data with errors and compute multiple CDFs."""
     x = np.asarray(x)
     x_err = np.asarray(x_err)
@@ -180,7 +276,7 @@ def plot_binned_data(x, y, num_bins=10, c='magenta',ax=None,scatter_props=None,r
     # Calculate mean and std of y values in each bin
     for i in range(num_bins):
         indices = bin_indices == i
-        if np.sum(indices) >= 2:  # Check if the bin contains at least 3 samples
+        if np.sum(indices) >= 4:  # Check if the bin contains at least 3 samples
             y_bin_means.append(np.nanmean(y[indices]))
             y_bin_stds.append(np.nanstd(y[indices]))
             x_bin_centers.append((bins[i] + bins[i+1]) / 2)
@@ -203,7 +299,8 @@ def plot_binned_data(x, y, num_bins=10, c='magenta',ax=None,scatter_props=None,r
 
     # Plotting the results
     if ax==None:
-        plt.errorbar(x_bin_centers, y_bin_means, yerr=y_bin_stds, fmt='o-', ecolor=c, capsize=2, markersize=2,color=c,linewidth=1)
+        plt.errorbar(x_bin_centers, y_bin_means, yerr=y_bin_stds, fmt='o-', ecolor=c, capsize=2, markersize=2,color=c,linewidth=1
+                     ,alpha=0.7)
     else:
         ax.errorbar(x_bin_centers, y_bin_means, yerr=y_bin_stds, **scatter_props)
                  #   fmt='o-', ecolor=c, capsize=2, markersize=2,color=c,linewidth=1)
@@ -339,21 +436,22 @@ def plot_cdf_with_bins(x, y,yerr, bin_edges,log=True,pdf=False,num_pdf=False):
         # Select y-values that fall into the current bin
         Ts = y[mask]
         Ts_err=yerr[mask]
+        print(len(Ts))
         
         if log:
-            all,x1,y1=bootstrap_cdf(Ts,Ts_err,log=log,xmin=np.min(np.log10(Ts)),xmax=np.max(np.log10(Ts)),
-                                    trials=500,bins=30,pdf=pdf,num_pdf=num_pdf)
+            x1, y_median, y_lo, y_hi=bootstrap_cdf(Ts,Ts_err,log=log,xmin=np.min(np.log10(Ts)),xmax=np.max(np.log10(Ts)),
+                                    trials=1000,bins=30,pdf=pdf,num_pdf=num_pdf)
         else:
-            all,x1,y1=bootstrap_cdf(Ts,Ts_err,log=log,xmin=np.min(Ts),xmax=np.max(Ts),
-                                    trials=500,bins=30,pdf=pdf,num_pdf=num_pdf)
+            x1, y_median, y_lo, y_hi=bootstrap_cdf(Ts,Ts_err,log=log,xmin=np.min(Ts),xmax=np.max(Ts),
+                                    trials=1000,bins=30,pdf=pdf,num_pdf=num_pdf)
             
-        #if pdf or num_pdf:    
-        all_y = np.array([y_r for _, y_r in all])
+        # #if pdf or num_pdf:    
+        # all_y = np.array([y_r for _, y_r in all])
 
-        # Calculate percentiles
-        y_median = np.percentile(all_y, 50.0, axis=0)
-        y_lo = np.percentile(all_y, 15.9, axis=0)
-        y_hi = np.percentile(all_y, 84.1, axis=0)
+        # # Calculate percentiles
+        # y_median = np.percentile(all_y, 50.0, axis=0)
+        # y_lo = np.percentile(all_y, 15.9, axis=0)
+        # y_hi = np.percentile(all_y, 84.1, axis=0)
         if pdf or num_pdf:
             plt.fill_between(x1, y_lo, y_hi, step='pre', color=color[i], alpha=0.1)
         else:
@@ -367,9 +465,9 @@ def plot_cdf_with_bins(x, y,yerr, bin_edges,log=True,pdf=False,num_pdf=False):
             x1 = np.concatenate([[x1[0]], x1, [x1[-1]]])
             y_median = np.concatenate([[0], y_median, [0]])
         if i== len(bin_edges) - 2:
-            plt.step(x1, y_median, label=f' >{bin_edges[i]}',linewidth=2,c=color[i])
+            plt.step(x1, y_median, label=f' >{bin_edges[i]:.2f}',linewidth=2,c=color[i])
         else:
-            plt.step(x1, y_median, label=f'[{bin_edges[i]}, {bin_edges[i + 1]})',linewidth=2,c=color[i])
+            plt.step(x1, y_median, label=f'[{bin_edges[i]:.2f}, {bin_edges[i + 1]:.2f})',linewidth=2,c=color[i])
         
         
             
@@ -393,6 +491,12 @@ def plot_cdf_pdf( y,yerr, log=True,pdf=False,num_pdf=False,c=None,lab=None):
     # Ensure the bin edges are sorted
     line_styles = ['-', '--', '-.', ':']
     color=c
+    if log:
+        xmin_all = min(np.nanmin(arr) for arr in y if len(arr) > 0)
+        xmax_all = max(np.nanmax(arr) for arr in y if len(arr) > 0)
+    else:
+        xmin_all = min(np.nanmin(arr) for arr in y if len(arr) > 0)
+        xmax_all = max(np.nanmax(arr) for arr in y if len(arr) > 0)
     
     # Loop through each pair of bin edges to create CDFs for each bin
     for i in range(len(y)):
@@ -416,22 +520,27 @@ def plot_cdf_pdf( y,yerr, log=True,pdf=False,num_pdf=False,c=None,lab=None):
             y_median=y1
             
         else:
-            Ts_err=Ts_err[mask]
+            Ts_err = Ts_err[mask]
             if log:
-                all,x1,y1=bootstrap_cdf(Ts,Ts_err,log=log,xmin=np.nanmin(np.log10(Ts)),xmax=np.nanmax(np.log10(Ts)),
-                                        trials=500,bins=30,pdf=pdf,num_pdf=num_pdf)
+                p = Ts > 0
+                Ts, Ts_err = Ts[p], Ts_err[p]
+                xmin = np.nanmin(np.log10(Ts))
+                xmax = np.nanmax(np.log10(Ts))
             else:
-                all,x1,y1=bootstrap_cdf(Ts,Ts_err,log=log,xmin=np.nanmin(Ts),xmax=np.nanmax(Ts),
-                                        trials=500,bins=30,pdf=pdf,num_pdf=num_pdf)
-                
-            #if pdf or num_pdf:    
-            all_y = np.array([y_r for _, y_r in all])
+                xmin = np.nanmin(Ts)
+                xmax = np.nanmax(Ts)
 
-            # Calculate percentiles
-            y_median = np.percentile(all_y, 50.0, axis=0)
-            y_lo = np.percentile(all_y, 15.9, axis=0)
-            y_hi = np.percentile(all_y, 84.1, axis=0)
+            x1, y_median, y_lo, y_hi = bootstrap_cdf(
+                Ts, Ts_err,
+                trials=100, bins=30, log=log,
+                xmin=xmin, xmax=xmax,
+                pdf=pdf, num_pdf=num_pdf,
+                use_errors=False,   # set False if you want bootstrap-only
+                seed=0
+            )
+
             plt.fill_between(x1, y_lo, y_hi, step='pre', color=color[i], alpha=0.3)
+            #plt.step(x1, y_median, label=lab[i], linewidth=2, c=color[i])
         
         if pdf or num_pdf:
             x1 = np.concatenate([[x1[0]], x1, [x1[-1]]])
@@ -642,11 +751,12 @@ def plot_scatter_hist(x_LMC, y_LMC,x_BIG, y_BIG,err=[],c1='orange',c2='tab:blue'
         spine.set_linewidth(2)
 
 
-def plot_scatter_hist_all(x_LMC, y_LMC,xerr=[],yerr=[],col=[],lab=[],marker=[],size=[],
+def plot_scatter_hist_all(x_LMC, y_LMC,xerr=[],yerr=[],col=[],lab=[],marker=[],size=[],fit=[],lab_fit=[],
                       xlabel=r'Log($\mathbf{N_{HI,CNM}+N_{HI,WNM}(cm^{-2})}$)',ylabel=r'Log($\mathbf{f_{CNM}}$)',
-                      hist=True,log=False,contour=False,xlog=False,ylog=False,pdf=False):
+                      hist=True,log=False,contour=False,xlog=False,ylog=False,pdf=False,figsize0=(8, 7)
+                      ,xrange=[-1,20]):
         # Setup figure with gridspec
-    fig = plt.figure(figsize=(8, 7), dpi=300)
+    fig = plt.figure(figsize=figsize0, dpi=300)
     if hist:
         gs = gridspec.GridSpec(4, 4, wspace=0.1, hspace=0.1)
         # Main scatter plot
@@ -681,11 +791,16 @@ def plot_scatter_hist_all(x_LMC, y_LMC,xerr=[],yerr=[],col=[],lab=[],marker=[],s
         else:
             xe_=xerr[i]
         ax_main.errorbar(x_LMC[i], y_LMC[i], xerr=xe_, yerr=yerr[i], ecolor=col[i],marker=marker[i],
-             elinewidth=0.5, capsize=0,c=col[i],alpha=0.15,fmt='none')
-        ax_main.scatter(x_LMC[i], y_LMC[i], s=size[i], c=col[i], alpha=0.5, linewidth=0.5, label=lab[i],marker=marker[i],)
+             elinewidth=0.5, capsize=0,c=col[i],alpha=0.2,fmt='none')
+        ax_main.scatter(x_LMC[i], y_LMC[i], s=size[i], c=col[i], alpha=0.4, linewidth=0.5, label=lab[i],marker=marker[i],)
+        #print(len(fit[i]))
+        if len(fit[i])>0:
+            x_fit=fit[i][0]
+            y_fit=fit[i][1]
+            ax_main.plot(x_fit, y_fit, color=col[i],  label=lab_fit[i])
         
-        x_min = min((xi - 1*ei).min() for xi, ei in zip(x_LMC, xerr))
-        x_max = max((xi + 20*ei).max() for xi, ei in zip(x_LMC, xerr))
+        x_min = min((xi + xrange[0]*ei).min() for xi, ei in zip(x_LMC, xerr))
+        x_max = max((xi + xrange[1]*ei).max() for xi, ei in zip(x_LMC, xerr))
 
             
         ax_main.set_xlim(x_min, x_max)
@@ -706,6 +821,9 @@ def plot_scatter_hist_all(x_LMC, y_LMC,xerr=[],yerr=[],col=[],lab=[],marker=[],s
             else:
                 bins_y = np.linspace(min(np.concatenate(y_LMC)),max(np.concatenate(y_LMC)), 15)
            # print(bins_x,bins_y)
+            # his=np.log10(x_LMC[i]) if xlog else x_LMC[i]
+            # ax_xhist.hist(his,bins=15, color=col[i], alpha=0.6, density=pdf, histtype='step', edgecolor=col[i], linewidth=2)
+           
             ax_xhist.hist(x_LMC[i], bins=bins_x, color=col[i], alpha=0.6, density=pdf, histtype='step', edgecolor=col[i], linewidth=2)
             ax_xhist.axvline(np.median(x_LMC[i]), color=col[i], linestyle='--', linewidth=1.5)
             ax_xhist.tick_params(axis='x', which='both', bottom=False, top=False, labelbottom=False,)
@@ -717,7 +835,9 @@ def plot_scatter_hist_all(x_LMC, y_LMC,xerr=[],yerr=[],col=[],lab=[],marker=[],s
             ax_xhist.spines['bottom'].set_linewidth(2)
             ax_xhist.spines['right'].set_linewidth(2)
             ax_xhist.spines['top'].set_linewidth(2)
-
+            #if ylog:
+            #his=np.log10(y_LMC[i]) if ylog else y_LMC[i]
+            #ax_yhist.hist(his,bins=15,orientation='horizontal', color=col[i], alpha=0.6, density=pdf, histtype='step', edgecolor=col[i], linewidth=2)
             ax_yhist.hist(y_LMC[i], bins=bins_y, orientation='horizontal', color=col[i], alpha=0.6, density=pdf, histtype='step', edgecolor=col[i], linewidth=2)
             ax_yhist.axhline(np.median(y_LMC[i]), color=col[i], linestyle='--', linewidth=1.5)
            # ax_yhist.xaxis.tick_top()
@@ -732,6 +852,9 @@ def plot_scatter_hist_all(x_LMC, y_LMC,xerr=[],yerr=[],col=[],lab=[],marker=[],s
             ax_yhist.spines['right'].set_linewidth(2)
             ax_yhist.spines['top'].set_linewidth(2)
             
+            #print(ax_main.get_ylim())
+            #ax_xhist.set_xlim((np.log10(ax_main.get_xlim())[0],np.log10(ax_main.get_xlim())[1]))
+            #ax_yhist.set_ylim((np.log10(ax_main.get_ylim())[0],np.log10(ax_main.get_ylim())[1]))
             ax_xhist.set_xlim(ax_main.get_xlim())
             ax_yhist.set_ylim(ax_main.get_ylim())
             if xlog:
@@ -744,7 +867,7 @@ def plot_scatter_hist_all(x_LMC, y_LMC,xerr=[],yerr=[],col=[],lab=[],marker=[],s
     
     ax_main.set_xlabel(xlabel, fontsize=12, fontweight='bold')
     ax_main.set_ylabel(ylabel, fontsize=12, fontweight='bold')
-    ax_main.legend(prop={'size': 9, 'weight': 'bold'})
+    ax_main.legend(prop={'size': 10, 'weight': 'bold'})
     
     if xlog:
         ax_main.set_xscale('log')
@@ -1031,3 +1154,72 @@ def add_size_legend(ax, size_labels, title, color, ncol=3, p=1):
                        frameon=True, labelspacing=0.5, handletextpad=0.5, borderpad=0)
     plt.setp(legend.get_texts(), color=color)
     plt.setp(legend.get_title(), color=color)
+    
+    
+
+def bootstrap_mean_median(values, errors, n_boot=1000, random_state=None):
+    """
+    Bootstrap mean and median with measurement uncertainties.
+
+    Parameters
+    ----------
+    values : array-like
+        Measured values
+    errors : array-like
+        1-sigma uncertainties for each value
+    n_boot : int
+        Number of bootstrap iterations
+    random_state : int or None
+        Random seed
+
+    Returns
+    -------
+    mean_boot : ndarray
+        Bootstrap mean distribution
+    median_boot : ndarray
+        Bootstrap median distribution
+    """
+    rng = np.random.default_rng(random_state)
+
+    values = np.asarray(values)
+    errors = np.asarray(errors)
+    n = len(values)
+
+    mean_boot = np.empty(n_boot)
+    median_boot = np.empty(n_boot)
+
+    for i in range(n_boot):
+        # 1. Perturb data by uncertainties
+        perturbed = rng.normal(values, errors)
+
+        # 2. Resample with replacement
+        sample = rng.choice(perturbed, size=n, replace=True)
+
+        # 3. Compute statistics
+        mean_boot[i] = np.mean(sample)
+        median_boot[i] = np.median(sample)
+
+    return mean_boot, median_boot
+
+
+
+
+
+def r2_log_relation(x, y):
+    """
+    Compute R^2 for log10(y) vs log10(x).
+    x, y must be positive arrays.
+    """
+    x = np.asarray(x)
+    y = np.asarray(y)
+
+    m = (x > 0) & (y > 0)
+    lx = np.log10(x[m]).reshape(-1, 1)
+    ly = np.log10(y[m])
+
+    model = LinearRegression().fit(lx, ly)
+    r2 = model.score(lx, ly)  # R^2
+
+    return r2, model.coef_[0], model.intercept_
+
+
