@@ -16,7 +16,7 @@ from astropy import wcs
 from reproject import reproject_interp
 from astropy.wcs import WCSSUB_CELESTIAL
 from sklearn.linear_model import LinearRegression
-
+import matplotlib.colors as mcolors
 
 # Sample DataFrames
 # Assuming 'CNM' and 'EBV_origin' are already defined with 'Ra', 'Dec', 'Ra1', 'Dec1'
@@ -91,7 +91,7 @@ def cdf(_data, bins=30,log=False,xmin=-1e20,xmax=1e20,pdf=False,num_pdf=False):
     #return adjusted_bin_edges, cdf
     
 
-def bootstrap_cdf(x, x_err=None, trials=1000, bins=30, log=False,
+def bootstrap_cdf(x, x_err=None, trials=100, bins=30, log=False,
                    xmin=None, xmax=None, pdf=False, num_pdf=False,
                    use_errors=True, seed=None, cap_factor=50.0):
     """
@@ -180,9 +180,9 @@ def bootstrap_cdf(x, x_err=None, trials=1000, bins=30, log=False,
     # percentiles (choose what you want)
     y_med = np.percentile(all_y, 50.0, axis=0)
     y_lo  = np.percentile(all_y, 0, axis=0)  # ~68% CI
-    y_hi  = np.percentile(all_y, 100, axis=0)
+    y_hi  = np.percentile(all_y, 100, axis=0)  # ~68% CI
 
-    return xgrid_ref, y_med, y_lo, y_hi
+    return xgrid_ref, y_med, y_lo, y_hi,all_y
 
 
 def monte_cdf(x, x_err, trials=500,bins=40,log=False,xmin=-1e20,xmax=1e20,pdf=False,num_pdf=False):
@@ -325,6 +325,7 @@ def add_mask_mean(ra, dec, radius_arcsec, filename, dataloc=0):
 
     # Check bounds
     if not (0 <= x < image_data.shape[1] and 0 <= y < image_data.shape[0]):
+        #return np.nan, np.nan
         return 0, 0
 
     try:
@@ -332,14 +333,17 @@ def add_mask_mean(ra, dec, radius_arcsec, filename, dataloc=0):
         size_pix = (radius_arcsec / 3600) / pixel_scale_deg * 2  # diameter
 
         cutout = Cutout2D(image_data, (x, y), size_pix, wcs=wcs, mode='partial', fill_value=np.nan)
-        values = cutout.data[~np.isnan(cutout.data)]
+        values = cutout.data
 
-        if values.size == 0:
-            return 0, 0
+        if np.isnan(values).all():
+            #return np.nan, np.nan
+            return 0,0
         return np.nanmean(values), np.nanstd(values)
 
     except Exception:
+        #return np.nan, np.nan
         return 0, 0
+
 
 def find_moment1(Ra,Dec,file_name,R_out=4,R_in=0):
     mom=[]
@@ -439,10 +443,10 @@ def plot_cdf_with_bins(x, y,yerr, bin_edges,log=True,pdf=False,num_pdf=False):
         print(len(Ts))
         
         if log:
-            x1, y_median, y_lo, y_hi=bootstrap_cdf(Ts,Ts_err,log=log,xmin=np.min(np.log10(Ts)),xmax=np.max(np.log10(Ts)),
+            x1, y_median, y_lo, y_hi,ally=bootstrap_cdf(Ts,Ts_err,log=log,xmin=np.min(np.log10(Ts)),xmax=np.max(np.log10(Ts)),
                                     trials=1000,bins=30,pdf=pdf,num_pdf=num_pdf)
         else:
-            x1, y_median, y_lo, y_hi=bootstrap_cdf(Ts,Ts_err,log=log,xmin=np.min(Ts),xmax=np.max(Ts),
+            x1, y_median, y_lo, y_hi,ally=bootstrap_cdf(Ts,Ts_err,log=log,xmin=np.min(Ts),xmax=np.max(Ts),
                                     trials=1000,bins=30,pdf=pdf,num_pdf=num_pdf)
             
         # #if pdf or num_pdf:    
@@ -478,6 +482,16 @@ def plot_cdf_with_bins(x, y,yerr, bin_edges,log=True,pdf=False,num_pdf=False):
 
         # Plot the CDF for the current bin
         
+
+
+def lighten_color(color, amount=0.5):
+    """
+    amount=0 → original color
+    amount=1 → white
+    """
+    c = np.array(mcolors.to_rgb(color))
+    return tuple(c + (1 - c) * amount)
+        
 def plot_cdf_pdf( y,yerr, log=True,pdf=False,num_pdf=False,c=None,lab=None):
     """
     Plots the CDF for the y-values within manually assigned bins of x.
@@ -491,6 +505,7 @@ def plot_cdf_pdf( y,yerr, log=True,pdf=False,num_pdf=False,c=None,lab=None):
     # Ensure the bin edges are sorted
     line_styles = ['-', '--', '-.', ':']
     color=c
+    
     if log:
         xmin_all = min(np.nanmin(arr) for arr in y if len(arr) > 0)
         xmax_all = max(np.nanmax(arr) for arr in y if len(arr) > 0)
@@ -530,22 +545,33 @@ def plot_cdf_pdf( y,yerr, log=True,pdf=False,num_pdf=False,c=None,lab=None):
                 xmin = np.nanmin(Ts)
                 xmax = np.nanmax(Ts)
 
-            x1, y_median, y_lo, y_hi = bootstrap_cdf(
+            x1, y_median, y_lo, y_hi,ally = bootstrap_cdf(
                 Ts, Ts_err,
-                trials=100, bins=30, log=log,
+                trials=100, bins=20, log=log,
                 xmin=xmin, xmax=xmax,
                 pdf=pdf, num_pdf=num_pdf,
                 use_errors=False,   # set False if you want bootstrap-only
                 seed=0
             )
-
-            plt.fill_between(x1, y_lo, y_hi, step='pre', color=color[i], alpha=0.3)
+            if pdf or num_pdf:
+                gap= (x1[1] - x1[0])
+                x1 = np.concatenate([[x1[0]]-gap, x1, [x1[-1]]+gap])
+                y_lo = np.concatenate([[0], y_lo, [0]])
+                y_hi = np.concatenate([[0], y_hi, [0]])
+                plt.fill_between(x1, y_lo, y_hi, step='pre', color=color[i], alpha=0.3)
+            else:
+                light_color = lighten_color(color[i], amount=0.6)
+                plt.plot(x1,ally.T,alpha=0.4,color=light_color,)
             #plt.step(x1, y_median, label=lab[i], linewidth=2, c=color[i])
         
         if pdf or num_pdf:
-            x1 = np.concatenate([[x1[0]], x1, [x1[-1]]])
+            #gap= (x1[1] - x1[0])
+            #x1 = np.concatenate([[x1[0]]-gap, x1, [x1[-1]]+gap])
             y_median = np.concatenate([[0], y_median, [0]])
-        plt.step(x1, y_median, label=lab[i],linewidth=2,c=color[i])
+            print(x1,y_median)
+            plt.step(x1, y_median, label=lab[i],linewidth=2,c=color[i],zorder=10000)
+        else:
+            plt.plot(x1, y_median, label=lab[i],linewidth=2,c=color[i],zorder=10000)
        
 
 
@@ -792,7 +818,7 @@ def plot_scatter_hist_all(x_LMC, y_LMC,xerr=[],yerr=[],col=[],lab=[],marker=[],s
             xe_=xerr[i]
         ax_main.errorbar(x_LMC[i], y_LMC[i], xerr=xe_, yerr=yerr[i], ecolor=col[i],marker=marker[i],
              elinewidth=0.5, capsize=0,c=col[i],alpha=0.2,fmt='none')
-        ax_main.scatter(x_LMC[i], y_LMC[i], s=size[i], c=col[i], alpha=0.4, linewidth=0.5, label=lab[i],marker=marker[i],)
+        ax_main.scatter(x_LMC[i], y_LMC[i], s=size[i], c=col[i], alpha=0.45, linewidth=0.5, label=lab[i],marker=marker[i],)
         #print(len(fit[i]))
         if len(fit[i])>0:
             x_fit=fit[i][0]
@@ -1221,5 +1247,4 @@ def r2_log_relation(x, y):
     r2 = model.score(lx, ly)  # R^2
 
     return r2, model.coef_[0], model.intercept_
-
 
